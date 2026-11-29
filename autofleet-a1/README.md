@@ -17,10 +17,19 @@ eval/ ──► 30 questions + scorer + stub agents      tests/ ──► truth 
 ```bash
 pip install -r requirements.txt
 python data/generate.py          # deterministic (seed 42); rewrites data/ and truth.json
-python -m pytest -q              # 17 tests: all 5 planted truths recovered, server works over stdio
+python -m pytest -q              # 26 tests: all 5 planted truths recovered, server works over stdio
 python eval/build_questions.py   # regenerate the 30 eval questions from the tools
 python eval/stub_agents.py oracle > /tmp/r.jsonl && python eval/score.py /tmp/r.jsonl
 ```
+
+## Dashboard (KPI panels + chat), in your browser
+```bash
+pip install -r requirements.txt
+python app.py            # opens http://127.0.0.1:7860   (Windows: double-click run_dashboard.bat)
+```
+Left: live readiness by site, weekly trend by region, top causes, backlog by age, and rule-based alerts, all computed from the
+tool library with no model. Right: chat with the agent; every answer shows which tools it called. Pick Gemini, Kimi, a local
+Ollama model, or the offline demo under *Model settings*. Keys are typed into a password box and kept in memory only.
 
 ## Run it as a notebook (Jupyter or Colab)
 Open `notebooks/autofleet_a1_agent.ipynb`. It runs the whole pipeline: data, KPI tools, the tool-calling agent
@@ -79,4 +88,4 @@ Dataset: 4,583 work orders, 300 vehicles, 5 sites, 8 weeks (plan said ~4,000; cl
 | 7 Playbook RAG | done, TF-IDF (embedding + FAISS swap is an exercise) |
 | 8 Messy data / model comparison | model comparison tooling done (`eval/compare.py`, notebook section 7); messy data not started |
 | 9 What-if `simulate` | not started |
-| 10 UI / diagram / demo | notebook host done; Gradio UI, diagram, demo script not started |
+| 10 UI / diagram / demo | Gradio dashboard done (`app.py`); architecture diagram and 3-minute demo script not started |

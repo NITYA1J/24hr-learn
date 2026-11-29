@@ -4,5 +4,6 @@ pydantic>=2
 mcp>=2.0           # MCP server + client (server.py, notebook section 7)
 anthropic>=0.40    # Claude backend (agent/loop.py ClaudeBackend)
 openai>=1.40       # optional: open models / Kimi via OpenAI-compatible APIs (OpenAICompatBackend)
+gradio>=6         # dashboard UI (app.py); the code uses the Gradio 6 chat format
 pytest>=8
 # notebook testing (optional): nbclient nbformat ipykernel
