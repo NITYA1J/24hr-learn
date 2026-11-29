@@ -198,7 +198,7 @@ def test_dashboard_builds_and_renders(ns, tmp_path):
     fig = ns.render_charts("All sites")
     fig.savefig(tmp_path / "all.png"); ns.render_charts("C").savefig(tmp_path / "c.png")
     assert (tmp_path / "all.png").stat().st_size > 20000
-    assert len(ns.dashboard.children) == 4 and [ns.dashboard.get_title(i) for i in range(4)] == ["Dashboard", "Ask the assistant", "Agent monitor", "Evaluation"]
+    assert len(ns.dashboard.children) == 5 and [ns.dashboard.get_title(i) for i in range(5)] == ["Dashboard", "Ask the assistant", "Give the agent a job", "Agent monitor", "Evaluation"]
 
 
 def test_dashboard_chat_handler_works_and_survives_errors(ns):
@@ -253,3 +253,110 @@ def test_monitor_shows_a_broken_agent(ns):
         assert g["AGENT_RUNS"][-1]["error"].startswith("RuntimeError")
     finally:
         g["llm"] = old
+
+
+# ------------------------------------------------------------------ job mode
+def test_what_if_is_sane(ns):
+    base = ns.fleet_readiness(site="C")["sites"][0]["readiness_pct"]
+    r = ns.what_if("C", add_night_technicians=3)
+    assert r["baseline_readiness_pct"] == base and r["change_pts"] > 3 and r["estimated_readiness_pct"] > base
+    assert r["current_technicians"]["night"] == 2 and "Rough" in r["caution"] and len(r["assumptions"]) == 3
+    assert ns.what_if("C")["change_pts"] == 0
+    assert ns.what_if("C", parts_delay_days=2)["change_pts"] < 0                                   # late parts hurt
+    assert ns.what_if("A", add_night_technicians=3)["change_pts"] < r["change_pts"]               # the healthy site gains much less
+    assert ns.what_if("C", add_night_technicians=50)["estimated_readiness_pct"] <= 100
+    for bad in ({"site": "Z"}, {"site": None}, {"site": "C", "add_night_technicians": -1}):
+        with pytest.raises(ValueError):
+            ns.what_if(**bad)
+
+
+def test_prioritize_backlog(ns):
+    r = ns.prioritize_backlog("C", n=3)
+    assert r["site"] == "C" and len(r["top"]) <= 3 and all(x["site"] == "C" for x in r["top"])
+    whole = ns.prioritize_backlog(n=50)
+    assert whole["open_work_orders"] == len(whole["top"]) and whole["open_work_orders"] > 5
+    assert [x["age_days"] for x in whole["top"]][0] >= 0
+
+
+def test_build_report_writes_a_grounded_file(ns, tmp_path, monkeypatch):
+    monkeypatch.setitem(ns.build_report.__globals__, "REPORT_DIR", tmp_path)
+    r = ns.build_report("C")
+    text = (tmp_path / r["path"].split("/")[-1]).read_text()
+    assert "Site C" in text and "sensor_calibration" in text and "Human review" not in text.split("Prepared by")[0]
+    assert "require human review" in text and "## Recommended playbooks" in text and len(r["highlights"]) == 4
+    assert "Fleet" in ns.build_report("fleet")["scope"] and "Fleet" in ns.build_report("all")["scope"]
+    with pytest.raises(ValueError):
+        ns.build_report("Z")
+
+
+def test_propose_action_only_queues(ns):
+    before = len(ns.ACTION_QUEUE)
+    r = ns.propose_action("Add 3 night technicians at Site C", "C", "below target", "about +6 points")
+    assert r["status"] == "pending human approval" and "Nothing has been changed" in r["note"]
+    item = ns.ACTION_QUEUE[-1]
+    assert len(ns.ACTION_QUEUE) == before + 1 and item["status"] == "pending" and item["decided"] == ""
+    for bad in (dict(action="x", site="Z", rationale="r"), dict(action="x", site=None, rationale="r"), dict(action=" ", site="C", rationale="r")):
+        with pytest.raises(ValueError):
+            ns.propose_action(**bad)
+
+
+def test_question_answering_keeps_only_the_original_tools(ns):
+    assert len(ns.tool_specs()) == 8 and len(ns.tool_specs(ns.JOB_TOOLS)) == 12
+    assert {"what_if", "prioritize_backlog", "build_report", "propose_action"} <= set(ns.JOB_TOOLS) - set(ns.QA_TOOLS)
+    assert "Unknown tool" in ns.call_tool("propose_action", {"action": "x", "site": "C", "rationale": "r"}, allowed=ns.QA_TOOLS)["error"]
+    a, _ = ns.clean_args("what_if", {"site": "C", "add_night_technicians": "3", "parts_delay_days": "None"}, "what if we add 3")
+    assert a == {"site": "C", "add_night_technicians": 3}
+
+
+def test_run_job_end_to_end_with_the_offline_demo(ns, tmp_path, monkeypatch):
+    monkeypatch.setitem(ns.build_report.__globals__, "REPORT_DIR", tmp_path)
+    before = len(ns.ACTION_QUEUE)
+    events = []
+    out = ns.run_job("Prepare a recovery plan for Site C and add 3 night technicians", ns.MockJobBackend(),
+                     on_event=lambda k, **i: events.append(k))
+    names = [c["name"] for c in out["tool_calls"]]
+    assert names == ["fleet_readiness", "technician_productivity", "what_if", "prioritize_backlog", "build_report", "propose_action"]
+    assert len(out["proposals"]) == 1 and out["proposals"][0]["status"] == "pending" and len(ns.ACTION_QUEUE) == before + 1
+    assert len(out["reports"]) == 1 and Path(out["reports"][0]).exists()
+    assert "Needs your approval" in out["answer"] and "Human review" in out["answer"]
+    assert events.count("tool") == 6 and events[-1] == "answer"
+    allowed = [n for c in out["tool_calls"] for n in ns.flatten(c["result"])]
+    assert not [x for x in ns.nums(out["answer"]) if not any(ns.grounded(x, y) for y in allowed)]   # every number comes from a tool
+
+
+def test_job_mode_respects_the_call_limit_and_bad_arguments(ns):
+    loop = Scripted([("what_if", {"site": "Z"})] + [("prioritize_backlog", {"n": i}) for i in range(1, 15)], "done")
+    out = ns.run_job("do many things", loop, max_calls=4)
+    assert len(out["tool_calls"]) == 4 and out["tool_calls"][0]["result"]["error"].startswith("ValueError") and out["answer"] == "done"
+
+
+def test_dashboard_job_flow_and_approvals(ns, tmp_path, monkeypatch):
+    g = ns.run_job_clicked.__globals__
+    monkeypatch.setitem(ns.build_report.__globals__, "REPORT_DIR", tmp_path)
+    g["job_box"].value = g["JOB_TEMPLATES"]["Recovery plan for Site C (what-if + report + proposal)"]
+    n_before = len(g["AGENT_RUNS"])
+    ns.run_job_clicked()
+    assert len(g["AGENT_RUNS"]) == n_before + 1 and g["AGENT_RUNS"][-1]["kind"] == "job" and g["AGENT_RUNS"][-1]["grounded"] is True
+    assert g["job_btn"].disabled is False and g["job_btn"].description == "Run job"
+    pending = [a for a in ns.ACTION_QUEUE if a["status"] == "pending"]
+    assert pending and "pending" in str([w.value for c in g["approvals_box"].children for w in getattr(c, "children", [c]) if hasattr(w, "value")])
+    ns.decide(pending[0], "approved")
+    assert pending[0]["status"] == "approved" and pending[0]["decided"] != ""
+    ns.decide(pending[-1], "rejected") if len(pending) > 1 else None
+    assert "approved" in "".join(getattr(c, "value", "") for c in g["approvals_box"].children)
+
+
+def test_dashboard_job_failure_is_shown_not_raised(ns):
+    g = ns.run_job_clicked.__globals__
+
+    class Boom:
+        def complete(self, *a, **k):
+            raise RuntimeError("model exploded")
+    old_mode, old_fn = g["BACKEND_NAME"], g["current_job_llm"]
+    g["current_job_llm"] = lambda: Boom()
+    try:
+        g["job_box"].value = "do something"
+        ns.run_job_clicked()                                      # must not raise
+        assert g["job_btn"].disabled is False and g["AGENT_RUNS"][-1]["error"].startswith("RuntimeError")
+    finally:
+        g["current_job_llm"] = old_fn
