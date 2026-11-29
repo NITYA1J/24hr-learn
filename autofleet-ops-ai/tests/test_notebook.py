@@ -146,3 +146,29 @@ def test_scorer_flags_sloppy_agent(ns):
 
 def test_central_answer_check_logic(ns):
     assert ns.central["answer"]  # mock produced the four-part style answer text
+
+
+def test_clean_args_blocks_small_model_habits(ns):
+    q = "What is preventing our fleet from meeting its target?"
+    a, notes = ns.clean_args("fleet_readiness", {"site": "None", "start": "2023-09-01", "end": "2023-10-31"}, q)
+    assert a == {} and len(notes) == 2 and "no dates" in notes[0]
+    a, _ = ns.clean_args("top_bottlenecks", {"n": "3", "bogus": 1, "site": "null"}, q)
+    assert a == {"n": 3}
+    keep, n2 = ns.clean_args("fleet_readiness", {"start": "2025-06-01", "end": "2025-06-30"}, "Readiness in June 2025?")
+    assert keep == {"start": "2025-06-01", "end": "2025-06-30"} and n2 == []          # the user DID give dates: keep, so the data warning fires
+    keep, _ = ns.clean_args("service_cycle_time", {"start": "2026-02-02"}, "slow in weeks 5-6?")
+    assert "start" in keep
+
+
+def test_invented_arguments_no_longer_derail_the_central_question(ns):
+    # exactly what Qwen did: invented 2023 dates and the string "None" as the site
+    llm = Scripted([("top_bottlenecks", {"start": "2023-09-01", "end": "2023-10-31", "n": 3}),
+                    ("fleet_readiness", {"site": "None", "start": "2023-09-01", "end": "2023-10-31"})], "done")
+    out = ns.run_agent(ns.CENTRAL, llm)
+    assert all("error" not in c["result"] and "data_warning" not in c["result"] for c in out["tool_calls"])
+    assert out["tool_calls"][0]["result"]["top"][0]["category"] == "sensor_calibration"
+    assert "fleet" in out["tool_calls"][1]["result"] and "note" in out["tool_calls"][1]["result"]
+
+
+def test_prompt_states_data_range_and_workflow(ns):
+    assert "2026-01-05 to 2026-03-01" in ns.SYSTEM and "never pass the text 'None'" in ns.SYSTEM and "search_playbooks" in ns.SYSTEM
