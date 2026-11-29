@@ -26,7 +26,8 @@ No GPU? `BACKEND_NAME = "auto"` falls back to Gemini (if a key exists) or an off
 | 8 | The central question with an automatic four-part check | Q2 |
 | 9 | Guardrail demos: out-of-scope refusal, unknown site, dates outside the data, human-review line | Q6 guardrail |
 | 10 | Evaluation run and model comparison table | evaluation |
-| 11 | Limitations and next steps | |
+| 11 | Dashboard: KPI tiles, alerts, six charts, site filter, chat with the assistant, evaluation tab | UI |
+| 12 | Limitations and next steps | |
 
 ## What has and has not been tested
 - **Tested (10 automated tests, offline):** the data generator and all five planted truths, the KPI tools and their

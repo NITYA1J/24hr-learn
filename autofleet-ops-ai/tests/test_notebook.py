@@ -172,3 +172,48 @@ def test_invented_arguments_no_longer_derail_the_central_question(ns):
 
 def test_prompt_states_data_range_and_workflow(ns):
     assert "2026-01-05 to 2026-03-01" in ns.SYSTEM and "never pass the text 'None'" in ns.SYSTEM and "search_playbooks" in ns.SYSTEM
+
+
+def test_scorer_is_fair_about_sign_years_and_list_numbers(ns):
+    assert ns.grounded(2.71, -2.71) and ns.grounded(1.57, -1.57)          # "2.71 pts below target" for a gap of -2.71
+    assert ns.nums("Updated Jan 2026.\n1. First action\n2. Second action: 35.0%") == [35.0]
+    q = next(x for x in ns.QUESTIONS if x["id"] == "q04")                  # gap_pts expected -2.71
+    r = {"answer": "Site D is 2.71 points below its target.", "tool_calls": [{"name": "fleet_readiness", "args": {}, "result": ns.fleet_readiness(site="D")}]}
+    s = ns.score_one(q, r)
+    assert s["numeric_ok"] and not s["hallucinated"] and s["tool_ok"]
+
+
+def test_repeated_identical_calls_are_short_circuited(ns):
+    llm = Scripted([("fleet_readiness", {})] * 3, "done")
+    out = ns.run_agent("which site has the lowest readiness?", llm)
+    assert "sites" in out["tool_calls"][0]["result"] and "note" in out["tool_calls"][1]["result"] and "note" in out["tool_calls"][2]["result"]
+
+
+def test_dashboard_builds_and_renders(ns, tmp_path):
+    import matplotlib
+    matplotlib.use("Agg")
+    assert "Fleet readiness" in ns.kpi_tiles("All sites") and "Site C readiness" in ns.kpi_tiles("C")
+    html = ns.alerts_html()
+    assert "Site C" in html and "Region 2" in html and "night technicians" in html and "Site D</b> backlog" not in html
+    fig = ns.render_charts("All sites")
+    fig.savefig(tmp_path / "all.png"); ns.render_charts("C").savefig(tmp_path / "c.png")
+    assert (tmp_path / "all.png").stat().st_size > 20000
+    assert len(ns.dashboard.children) == 3 and [ns.dashboard.get_title(i) for i in range(3)] == ["Dashboard", "Ask the assistant", "Evaluation"]
+
+
+def test_dashboard_chat_handler_works_and_survives_errors(ns):
+    g = ns.ask_assistant.__globals__
+    g["question_box"].value = ns.CENTRAL
+    ns.ask_assistant()
+    assert g["ask_btn"].disabled is False and g["ask_btn"].description == "Ask" and g["question_box"].value == ""
+
+    class Boom:
+        def complete(self, *a, **k):
+            raise RuntimeError("model exploded")
+    old, g["llm"] = g["llm"], Boom()
+    try:
+        g["question_box"].value = "anything"
+        ns.ask_assistant()                                   # must not raise
+        assert g["ask_btn"].disabled is False
+    finally:
+        g["llm"] = old
