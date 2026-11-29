@@ -198,7 +198,7 @@ def test_dashboard_builds_and_renders(ns, tmp_path):
     fig = ns.render_charts("All sites")
     fig.savefig(tmp_path / "all.png"); ns.render_charts("C").savefig(tmp_path / "c.png")
     assert (tmp_path / "all.png").stat().st_size > 20000
-    assert len(ns.dashboard.children) == 3 and [ns.dashboard.get_title(i) for i in range(3)] == ["Dashboard", "Ask the assistant", "Evaluation"]
+    assert len(ns.dashboard.children) == 4 and [ns.dashboard.get_title(i) for i in range(4)] == ["Dashboard", "Ask the assistant", "Agent monitor", "Evaluation"]
 
 
 def test_dashboard_chat_handler_works_and_survives_errors(ns):
@@ -215,5 +215,41 @@ def test_dashboard_chat_handler_works_and_survives_errors(ns):
         g["question_box"].value = "anything"
         ns.ask_assistant()                                   # must not raise
         assert g["ask_btn"].disabled is False
+    finally:
+        g["llm"] = old
+
+
+def test_agent_emits_progress_events(ns):
+    events = []
+    llm = Scripted([("top_bottlenecks", {"n": 1})], "Sensor calibration costs 2.93 points.")
+    ns.run_agent("top cause?", llm, on_event=lambda kind, **info: events.append((kind, info)))
+    kinds = [k for k, _ in events]
+    assert kinds == ["thinking", "tool_start", "tool", "thinking", "answer"]
+    tool = events[2][1]
+    assert tool["name"] == "top_bottlenecks" and tool["error"] is False and tool["seconds"] >= 0
+
+
+def test_monitor_records_runs_and_health_check_passes_with_mock(ns):
+    g = ns.ask_assistant.__globals__
+    before = len(g["AGENT_RUNS"])
+    assert ns.run_health_check() is True                                     # mock answers the known question correctly
+    assert len(g["AGENT_RUNS"]) == before + 1 and g["AGENT_RUNS"][-1]["grounded"] is True
+    assert "The agent is working" in g["check_html"].value
+    assert "Done" in g["status_html"].value and "fleet_readiness" in g["health_html"].value
+    assert "answer ready" in g["live_html"].value
+
+
+def test_monitor_shows_a_broken_agent(ns):
+    g = ns.ask_assistant.__globals__
+
+    class Boom:
+        def complete(self, *a, **k):
+            raise RuntimeError("model exploded")
+    old, g["llm"] = g["llm"], Boom()
+    try:
+        assert ns.run_health_check() is False
+        assert "Error" in g["status_html"].value and "model exploded" in g["status_html"].value
+        assert "The agent has a problem" in g["check_html"].value
+        assert g["AGENT_RUNS"][-1]["error"].startswith("RuntimeError")
     finally:
         g["llm"] = old
