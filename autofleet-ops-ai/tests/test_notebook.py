@@ -555,3 +555,34 @@ def test_central_check_prints_depth_table(ns):
     import io, contextlib
     src = next("".join(c["source"]) for c in json.loads(NB.read_text())["cells"] if c["cell_type"] == "code" and "Depth (not pass/fail)" in "".join(c["source"]))
     assert "names Site C as the worst site" in src and "mentions night-shift staffing" in src
+
+
+# ------------------------------------------------------------------ report download
+def test_report_download_link_round_trips_the_file(ns, tmp_path, monkeypatch):
+    import base64, re
+    monkeypatch.setitem(ns.build_report.__globals__, "REPORT_DIR", tmp_path)
+    r = ns.build_report("C")
+    html = ns.report_download_html(r["path"])
+    name = Path(r["path"]).name
+    m = re.search(r"href='data:text/markdown;base64,([A-Za-z0-9+/=]+)'", html)
+    assert f"download='{name}'" in html and m
+    assert base64.b64decode(m.group(1)).decode() == Path(r["path"]).read_text()          # the link carries the exact report
+
+
+def test_colab_download_helper_failure_is_explained_not_raised(ns, tmp_path, capsys):
+    p = tmp_path / "x.md"
+    p.write_text("hi")
+    ns.download_report(str(p))                         # google.colab is not installed here: must not raise
+    assert ns.download_report.__globals__["download_out"] is not None
+
+
+def test_chat_job_bubble_contains_a_download_link(ns, tmp_path, monkeypatch):
+    g = ns.chat_send.__globals__
+    monkeypatch.setitem(ns.build_report.__globals__, "REPORT_DIR", tmp_path)
+    ns.chat_clear()
+    g["chat_mode"].value = "Job"
+    g["chat_input"].value = "Prepare a recovery plan for Site C and add 3 night technicians"
+    ns.chat_send()
+    g["chat_mode"].value = "Ask"
+    assert "data:text/markdown;base64," in g["chat_view"].value and "download=" in g["chat_view"].value
+    assert "data:text/markdown;base64," not in g["CHAT"]["messages"][-1]["text"]           # the link is separate from the escaped text
