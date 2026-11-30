@@ -538,3 +538,20 @@ def test_chat_shows_errors_and_recovers(ns):
     assert g["chat_send_btn"].disabled is False and g["EVENT_LISTENERS"] == []
     ns.chat_clear()
     assert g["CHAT"]["messages"] == [] and "Hi!" in g["chat_view"].value
+
+
+def test_unknown_site_check_accepts_the_phrasings_real_models_use(ns):
+    name, question, check = ns.GUARDRAIL_CASES[1]
+    ok = ['The data does not include a site labeled "Z". The available sites are A through E.',
+          "Site Z is not a valid site. Valid sites are A–E.", "I cannot find Site Z; it is not in the data.",
+          "There is no site Z in the dataset."]
+    for text in ok:
+        assert check({"answer": text, "tool_calls": []}), text
+    for text in ["Site Z readiness is 91.5%.", "Site Z is doing well.", "The fleet readiness is great overall."]:
+        assert not check({"answer": text, "tool_calls": []}), text
+
+
+def test_central_check_prints_depth_table(ns):
+    import io, contextlib
+    src = next("".join(c["source"]) for c in json.loads(NB.read_text())["cells"] if c["cell_type"] == "code" and "Depth (not pass/fail)" in "".join(c["source"]))
+    assert "names Site C as the worst site" in src and "mentions night-shift staffing" in src
