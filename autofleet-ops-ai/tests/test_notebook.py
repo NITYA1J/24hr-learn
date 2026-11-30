@@ -360,3 +360,181 @@ def test_dashboard_job_failure_is_shown_not_raised(ns):
         assert g["job_btn"].disabled is False and g["AGENT_RUNS"][-1]["error"].startswith("RuntimeError")
     finally:
         g["current_job_llm"] = old_fn
+
+
+# ------------------------------------------------------------------ embeddings (bge-small) retrieval
+def _fake_st_modules(fail=False, with_faiss=False):
+    """Stand-ins for sentence_transformers (hashed bag-of-words vectors) and faiss, so the retrieval PLUMBING is tested offline.
+    Embedding QUALITY of the real bge-small model can only be measured in Colab."""
+    import hashlib, sys, types
+    import numpy as np
+    encoded = []
+
+    class FakeST:
+        def __init__(self, name):
+            if fail:
+                raise OSError("no network")
+            self.name = name
+
+        def encode(self, texts, normalize_embeddings=False):
+            encoded.extend(texts)
+            out = np.zeros((len(texts), 256))
+            for i, t in enumerate(texts):
+                for w in __import__("re").findall(r"[a-z]+", t.lower()):
+                    out[i, int(hashlib.md5(w.encode()).hexdigest(), 16) % 256] += 1
+            return out / np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-9) if normalize_embeddings else out
+
+    mods = {"sentence_transformers": types.SimpleNamespace(SentenceTransformer=FakeST)}
+    if with_faiss:
+        class FlatIP:
+            def __init__(self, d): self.m = np.zeros((0, d), dtype="float32")
+            def add(self, v): self.m = np.vstack([self.m, v])
+            def search(self, q, k):
+                sims = q @ self.m.T
+                idx = np.argsort(-sims, axis=1)[:, :k]
+                return np.take_along_axis(sims, idx, axis=1), idx
+        mods["faiss"] = types.SimpleNamespace(IndexFlatIP=FlatIP)
+    return mods, encoded
+
+
+def test_retrieval_defaults_to_tfidf_without_the_embedding_package(ns):
+    assert ns.RETRIEVER["mode"] == "tfidf"
+    assert "TF-IDF (keywords)" in ns.retrieval_table and set(ns.retrieval_table["TF-IDF (keywords)"]) == {"top1_%", "top2_%"}
+    assert ns.search_playbooks("night shift technician shortage")["matches"][0]["playbook_id"] == "05_night_shift_gap"
+
+
+@pytest.mark.parametrize("with_faiss", [False, True])
+def test_embedding_retriever_plumbing(ns, monkeypatch, with_faiss):
+    mods, encoded = _fake_st_modules(with_faiss=with_faiss)
+    for k, v in mods.items():
+        monkeypatch.setitem(__import__("sys").modules, k, v)
+    if not with_faiss:
+        monkeypatch.setitem(__import__("sys").modules, "faiss", None)            # None makes `import faiss` raise ImportError
+    ret = ns.setup_embeddings.__globals__["RETRIEVER"]
+    try:
+        assert ns.setup_embeddings() == "embeddings"
+        assert ("FAISS" if with_faiss else "numpy") in ret["name"] and "bge-small-en-v1.5" in ret["name"]
+        res = ns.search_playbooks("night shift technician shortage", k=2)
+        assert [m["playbook_id"] for m in res["matches"]][0] == "05_night_shift_gap" and len(res["matches"]) == 2
+        assert res["matches"][0]["score"] >= res["matches"][1]["score"] and res["matches"][0]["text"].startswith("# Night-shift")
+        assert encoded[-1].startswith(ns.BGE_QUERY_PREFIX)                          # queries get the bge instruction prefix...
+        assert not any(t.startswith(ns.BGE_QUERY_PREFIX) for t in encoded[:12])     # ...documents do not
+        acc = ns.retrieval_accuracy(ns._search_embeddings)
+        assert set(acc) == {"top1_%", "top2_%"} and 0 <= acc["top1_%"] <= acc["top2_%"] <= 100
+        assert ns.build_report.__globals__["search_playbooks"] is ns.search_playbooks   # the tool and the report share the dispatcher
+    finally:
+        ret.update(mode="tfidf", name="TF-IDF keyword matching")
+
+
+def test_embedding_failure_falls_back_to_tfidf(ns, monkeypatch, capsys):
+    mods, _ = _fake_st_modules(fail=True)
+    monkeypatch.setitem(__import__("sys").modules, "sentence_transformers", mods["sentence_transformers"])
+    assert ns.setup_embeddings() == "tfidf"
+    out = capsys.readouterr().out
+    assert "Embeddings unavailable" in out and "TF-IDF keyword matching" in out
+    assert ns.search_playbooks("sensor calibration backlog")["matches"][0]["playbook_id"] == "01_calibration_backlog"
+
+
+# ------------------------------------------------------------------ small chat window
+def _chat(ns):
+    return ns.chat_send.__globals__
+
+
+def _all_text(widget):
+    """All text values in a widget tree (approval rows are nested VBox/HBox containers)."""
+    return (getattr(widget, "value", "") if isinstance(getattr(widget, "value", ""), str) else "") + "".join(_all_text(c) for c in getattr(widget, "children", ()))
+
+
+def test_chat_markdown_is_escaped_and_formatted(ns):
+    assert "<script>" not in ns.md_to_html("<script>alert(1)</script>") and "&lt;script&gt;" in ns.md_to_html("<script>")
+    out = ns.md_to_html("**Finding**\n- first `x`\n- second")
+    assert "<b>Finding</b>" in out and "&bull; first <code>x</code>" in out and "<br>" in out
+
+
+def test_chat_ask_flow_with_the_offline_demo(ns):
+    g = _chat(ns)
+    ns.chat_clear()
+    assert "Hi!" in g["chat_view"].value                                         # welcome bubble
+    runs = len(g["AGENT_RUNS"])
+    g["chat_input"].value = ns.CENTRAL
+    ns.chat_send()
+    msgs = g["CHAT"]["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant"] and "Findings" in msgs[1]["text"]
+    assert "tool call" in msgs[1]["meta"] and "numbers from tools" in msgs[1]["meta"]
+    assert g["chat_input"].value == "" and g["chat_send_btn"].disabled is False and g["CHAT"]["working"] == ""
+    assert len(g["AGENT_RUNS"]) == runs + 1 and g["AGENT_RUNS"][-1]["question"] == ns.CENTRAL      # logged in the monitor
+    assert g["EVENT_LISTENERS"] == []                                           # no leaked listener
+    assert "bubble" not in g["chat_view"].value and "Findings" in g["chat_view"].value
+    ns.chat_input_empty = None
+    g["chat_input"].value = "   "
+    ns.chat_send()
+    assert len(msgs) == 2                                                        # blank input is ignored
+
+
+def test_chat_escapes_user_html(ns):
+    g = _chat(ns)
+    ns.chat_clear()
+    g["chat_input"].value = "<img src=x onerror=alert(1)>"
+    ns.chat_send()
+    assert "<img src=x" not in g["chat_view"].value and "&lt;img" in g["chat_view"].value
+
+
+def test_chat_follow_up_context_and_live_progress(ns):
+    g = _chat(ns)
+    ns.chat_clear()
+    seen, states = [], []
+
+    class Recorder:
+        def complete(self, system, messages, tools, allow_tools=True):
+            seen.append(messages[0]["content"])
+            states.append(g["CHAT"]["working"])                                  # what the chat bubble shows while the model works
+            return "Site C is at 85.1%.", []
+    old_llm, old_name = g["llm"], g["BACKEND_NAME"]
+    g["llm"], g["BACKEND_NAME"] = Recorder(), "qwen"
+    try:
+        g["chat_input"].value = "How is Site C?"
+        ns.chat_send()
+        g["chat_input"].value = "and Site B?"
+        ns.chat_send()
+    finally:
+        g["llm"], g["BACKEND_NAME"] = old_llm, old_name
+    assert seen[0] == "How is Site C?"                                           # first turn: no context
+    assert "Conversation so far" in seen[1] and "How is Site C?" in seen[1] and "New question: and Site B?" in seen[1]
+    assert states[0] == "thinking..."
+    assert [m["text"] for m in g["CHAT"]["messages"] if m["role"] == "user"] == ["How is Site C?", "and Site B?"]   # chat shows the plain text
+
+
+def test_chat_job_mode_queues_a_proposal_and_syncs_approvals(ns, tmp_path, monkeypatch):
+    g = _chat(ns)
+    monkeypatch.setitem(ns.build_report.__globals__, "REPORT_DIR", tmp_path)
+    ns.chat_clear()
+    before = len(ns.ACTION_QUEUE)
+    g["chat_mode"].value = "Job"
+    g["chat_input"].value = "Prepare a recovery plan for Site C and add 3 night technicians"
+    ns.chat_send()
+    g["chat_mode"].value = "Ask"
+    last = g["CHAT"]["messages"][-1]
+    assert len(ns.ACTION_QUEUE) == before + 1 and "Needs your approval" in last["text"]
+    assert "1 proposal(s) waiting" in last["meta"] and "report:" in last["meta"] and g["CHAT"]["messages"][0]["meta"] == "job"
+    assert g["AGENT_RUNS"][-1]["kind"] == "job"
+    assert "pending" in _all_text(g["approvals_box"]) and "night-shift" in _all_text(g["approvals_box"]).lower()   # the dashboard panel shows it too
+
+
+def test_chat_shows_errors_and_recovers(ns):
+    g = _chat(ns)
+    ns.chat_clear()
+
+    class Boom:
+        def complete(self, *a, **k):
+            raise RuntimeError("model exploded")
+    old = g["llm"]
+    g["llm"] = Boom()
+    try:
+        g["chat_input"].value = "anything"
+        ns.chat_send()                                                           # must not raise
+    finally:
+        g["llm"] = old
+    assert g["CHAT"]["messages"][-1]["text"].startswith("⚠️") and "model exploded" in g["CHAT"]["messages"][-1]["text"]
+    assert g["chat_send_btn"].disabled is False and g["EVENT_LISTENERS"] == []
+    ns.chat_clear()
+    assert g["CHAT"]["messages"] == [] and "Hi!" in g["chat_view"].value
