@@ -37,12 +37,23 @@ No GPU? `BACKEND_NAME = "auto"` falls back to Gemini (if a key exists) or an off
   data-coverage warnings, tool specs, the tool-calling loop, the scorer, Qwen output parsing and message conversion,
   Gemini message handling (thought signatures, empty ids, rate-limit retry), and the guardrail checks against both
   well-behaved and misbehaving fake models.
-- **Embeddings:** the retrieval plumbing (index, bge query prefix, FAISS and numpy paths, fallback) is tested with a stand-in embedder. The real bge-small model and its retrieval accuracy have not been run; the notebook prints a TF-IDF vs bge-small table when you run it in Colab (TF-IDF baseline on the 12 paraphrased queries: 66.7% top-1, 83.3% top-2).
+- **Embeddings:** the retrieval plumbing (index, bge query prefix, FAISS and numpy paths, fallback) is tested offline with a stand-in embedder; the real bge-small accuracy was measured in Colab (see Results).
 - **Job mode:** tested offline (what-if model sanity, report file, approval queue, call limit, failure handling, the full flow with a demo backend). A real model planning multi-step jobs has not been run yet.
 - **Not yet run:** the live Qwen3-4B generation (needs a GPU and the model download) and the live Gemini calls.
   Results from those runs must be recorded after running the notebook in Colab.
 
-## Results (fill in after running in Colab)
+## Results (measured in Colab)
+
+**Playbook retrieval** (12 paraphrased queries; each should return its matching playbook; 1 query = 8.3 points):
+
+| Retriever | top-1 % | top-2 % |
+|---|---|---|
+| TF-IDF (keywords) | 66.7 | 83.3 |
+| bge-small embeddings | 83.3 | 100.0 |
+
+The agent receives the top 2 playbooks, so top-2 is the number that matters: embeddings found the right playbook for all 12 queries, TF-IDF missed 2. Small sample written by the author, so treat it as illustrative.
+
+**Agent evaluation** (30 questions):
 | Model | tool choice % | numeric % | refusal % | hallucination % |
 |---|---|---|---|---|
 | Qwen3-4B | | | | |
